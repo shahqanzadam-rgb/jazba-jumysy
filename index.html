@@ -1,0 +1,808 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { 
+  UploadCloud, FileText, BarChart2, BookOpen, Settings, 
+  User, Bell, LogOut, CheckCircle, Search, Trash2, Eye, 
+  Copy, Save, Download, Printer, RefreshCw, FileSpreadsheet,
+  CheckSquare, Image as ImageIcon, X, Info, Type, FolderOpen, PenTool
+} from 'lucide-react';
+
+// API кілті орындалу ортасынан автоматты түрде беріледі
+const apiKey = "";
+
+// Exponential backoff арқылы API сұранысын жіберу функциясы
+const fetchWithRetry = async (url, options, retries = 5) => {
+  const delays = [1000, 2000, 4000, 8000, 16000];
+  for (let i = 0; i < retries; i++) {
+    try {
+      const response = await fetch(url, options);
+      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      return await response.json();
+    } catch (error) {
+      if (i === retries - 1) throw error;
+      await new Promise(res => setTimeout(res, delays[i]));
+    }
+  }
+};
+
+const App = () => {
+  const [isChecking, setIsChecking] = useState(false);
+  const [checkProgress, setCheckProgress] = useState(0);
+  const [showResults, setShowResults] = useState(false);
+  const [fileUploaded, setFileUploaded] = useState(false);
+
+  const [activeTab, setActiveTab] = useState('new_check');
+  const [toastMessage, setToastMessage] = useState(null);
+
+  // Жүктелген файл немесе мәтін стейттері
+  const [uploadedFileName, setUploadedFileName] = useState('');
+  const [previewUrl, setPreviewUrl] = useState(null);
+  const [previewType, setPreviewType] = useState(''); // 'image' немесе 'text'
+  const [showPreviewModal, setShowPreviewModal] = useState(false);
+  
+  // AI-ға жіберілетін нақты мәліметтер
+  const [base64Data, setBase64Data] = useState(null);
+  const [mimeType, setMimeType] = useState(null);
+  const [textContent, setTextContent] = useState('');
+  const [showTextModal, setShowTextModal] = useState(false);
+  const [tempText, setTempText] = useState('');
+
+  // AI сараптамасының нәтижесі
+  const [analysisResult, setAnalysisResult] = useState(null);
+
+  // Шынайы архив стейті
+  const [archiveList, setArchiveList] = useState([]);
+
+  // Форма мәліметтері
+  const [formData, setFormData] = useState({
+    studentName: '',
+    grade: '',
+    subject: 'Қазақ тілі',
+    workType: 'Диктант',
+    term: 'I тоқсан',
+    topic: ''
+  });
+
+  const imageInputRef = useRef(null);
+
+  const checkSteps = [
+    "Жасанды интеллект қосылуда...",
+    "Қолжазбаны/мәтінді тану...",
+    "Орфографиялық және пунктуациялық талдау...",
+    "Грамматикалық талдау...",
+    "НЗМ критерийлері бойынша бағалау...",
+    "Педагогикалық қорытынды мен ұсыныстар дайындау..."
+  ];
+
+  const showToast = (message) => {
+    setToastMessage(message);
+    setTimeout(() => {
+      setToastMessage(null);
+    }, 4000);
+  };
+
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (file && file.type.startsWith('image/')) {
+      setUploadedFileName(file.name);
+      
+      const fileUrl = URL.createObjectURL(file);
+      setPreviewUrl(fileUrl);
+      setPreviewType('image');
+
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        setBase64Data(reader.result.split(',')[1]);
+        setMimeType(file.type);
+        setFileUploaded(true);
+        setTextContent(''); // Сурет жүктелсе мәтінді тазалаймыз
+      };
+      reader.readAsDataURL(file);
+    } else {
+      showToast("Тек қана сурет форматын (JPG, PNG) жүктеңіз.");
+    }
+  };
+
+  const handleTextSubmit = () => {
+    if (tempText.trim().length < 10) {
+      showToast("Мәтін тым қысқа. Кем дегенде бір сөйлем жазыңыз.");
+      return;
+    }
+    setTextContent(tempText);
+    setUploadedFileName('Электронды мәтін.txt');
+    setPreviewType('text');
+    setFileUploaded(true);
+    setBase64Data(null); // Мәтін енгізілсе суретті тазалаймыз
+    setShowTextModal(false);
+  };
+
+  const handleFormChange = (e) => {
+    const { name, value } = e.target;
+    setFormData(prev => ({ ...prev, [name]: value }));
+  };
+
+  const triggerImageUpload = () => imageInputRef.current?.click();
+
+  const startChecking = async () => {
+    if (!fileUploaded) {
+      showToast("Алдымен оқушы жұмысын жүктеңіз немесе мәтінді енгізіңіз!");
+      return;
+    }
+    
+    setIsChecking(true);
+    setAnalysisResult(null);
+    let step = 0;
+    
+    const progressInterval = setInterval(() => {
+      if (step < checkSteps.length - 1) {
+        step++;
+        setCheckProgress(step);
+      }
+    }, 1500);
+
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+      
+      const prompt = `Сен — 30 жылдық тәжірибесі бар, қазақ тілі пәнін терең меңгерген шебер ұстазсың.
+      Оқушының мына жазба жұмысын тексеріп, НЗМ (NIS) критерийлері бойынша бағала. Қателерді дәл тап.
+      ЕГЕР СУРЕТ БЕРІЛСЕ: Суреттегі қолжазбаны мұқият оқып талда және каллиграфиясына (жазу мәдениетіне, әріптердің байланысуына, ұқыптылығына) баға бер.
+      ЕГЕР ЭЛЕКТРОНДЫ МӘТІН БЕРІЛСЕ: каллиграфия өрісіне "Электронды мәтін (каллиграфия бағаланбайды)" деп жаз.
+      
+      ТӨМЕНДЕГІ JSON ФОРМАТЫНДА ҒАНА ЖАУАП БЕР:
+      {
+        "score": "баға (мысалы '4 / 5' немесе '3 / 5')",
+        "quality": "білім сапасы (мысалы '78%')",
+        "level": "деңгей (мысалы 'Орташадан жоғары' немесе 'Төмен')",
+        "calligraphy": "Қолжазба сапасы мен каллиграфиясы туралы қысқаша педагогикалық пікір",
+        "orthography": [{"wrong": "қате жазылған сөз", "type": "қандай қате (мысалы: үндестік заңы)", "correct": "дұрыс нұсқасы"}],
+        "punctuation": [{"wrong": "қате тыныс белгісі бар сөйлем", "correct": "дұрыс нұсқасы"}],
+        "grammar": [{"wrong": "қате грамматикалық қолданыс", "correct": "дұрыс нұсқасы"}],
+        "analysis": "Педагогикалық анықтама және оқушы деңгейін сипаттау (3-4 сөйлем)",
+        "recommendations": ["әдістемелік кеңес 1", "әдістемелік кеңес 2", "әдістемелік кеңес 3"],
+        "actionPlan": ["нақты іс-әрекет 1", "нақты іс-әрекет 2", "нақты іс-әрекет 3"]
+      }`;
+
+      let parts = [{ text: prompt }];
+      
+      if (base64Data) {
+        parts.push({
+          inlineData: {
+            mimeType: mimeType,
+            data: base64Data
+          }
+        });
+      } else if (textContent) {
+        parts.push({ text: `Оқушы жұмысының мәтіні: "${textContent}"` });
+      }
+
+      const payload = {
+        contents: [{ parts: parts }],
+        generationConfig: {
+          responseMimeType: "application/json",
+        }
+      };
+
+      const data = await fetchWithRetry(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      const jsonText = data.candidates[0].content.parts[0].text;
+      const parsedResult = JSON.parse(jsonText);
+      
+      setAnalysisResult(parsedResult);
+      setCheckProgress(checkSteps.length - 1);
+      
+      clearInterval(progressInterval);
+      setTimeout(() => {
+        setIsChecking(false);
+        setShowResults(true);
+      }, 1000);
+
+    } catch (error) {
+      console.error("AI Error:", error);
+      clearInterval(progressInterval);
+      showToast("Жүйеде қателік кетті. Мүмкін сурет тым бұлыңғыр немесе мәтін түсініксіз.");
+      setIsChecking(false);
+    }
+  };
+
+  const copyToClipboard = () => {
+    // Енді тұтас report-content емес, тек қажетті аймақты (copy-target) ғана көшіреміз
+    const reportElement = document.getElementById('copy-target');
+    if (!reportElement) return;
+
+    // Кестенің пішімін (форматын) сақтап көшіру үшін Selection API қолданамыз
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(reportElement);
+    selection.removeAllRanges();
+    selection.addRange(range);
+
+    try {
+      document.execCommand('copy');
+      showToast("Есеп кестелерімен бірге көшірілді (Word-қа қоюға дайын)!");
+    } catch (err) {
+      showToast("Көшіру мүмкін болмады.");
+    }
+    
+    // Бөлектелген (көкпен боялған) аймақты алып тастау
+    selection.removeAllRanges();
+  };
+
+  const saveReport = () => {
+    const newReport = {
+      id: Date.now(),
+      date: new Date().toLocaleDateString('kk-KZ'),
+      studentName: formData.studentName || "Көрсетілмеген",
+      grade: formData.grade,
+      subject: formData.subject,
+      workType: formData.workType,
+      term: formData.term,
+      topic: formData.topic,
+      analysisResult: analysisResult,
+      uploadedFileName: uploadedFileName
+    };
+    
+    setArchiveList(prev => [newReport, ...prev]);
+    showToast("Есеп архивке сәтті сақталды!");
+  };
+
+  const viewArchiveReport = (report) => {
+    setFormData({
+      studentName: report.studentName,
+      grade: report.grade,
+      subject: report.subject,
+      workType: report.workType,
+      term: report.term,
+      topic: report.topic
+    });
+    setAnalysisResult(report.analysisResult);
+    setUploadedFileName(report.uploadedFileName);
+    setShowResults(true);
+    setActiveTab('new_check');
+  };
+
+  const deleteFile = () => {
+    setFileUploaded(false);
+    setUploadedFileName('');
+    setPreviewUrl(null);
+    setPreviewType('');
+    setBase64Data(null);
+    setTextContent('');
+  };
+
+  return (
+    <div className="flex h-screen bg-[#F4F6F8] font-sans text-gray-800 relative">
+      
+      {/* Хабарламалар (Toast) */}
+      {toastMessage && (
+        <div className="fixed top-6 left-1/2 transform -translate-x-1/2 z-50 bg-gray-800 text-white px-6 py-3 rounded-full shadow-lg flex items-center gap-3">
+          <Info size={20} className="text-blue-400" />
+          <span className="font-medium">{toastMessage}</span>
+        </div>
+      )}
+
+      {/* СОЛ ЖАҚ ПАНЕЛЬ */}
+      <aside className="w-64 bg-white shadow-lg flex flex-col justify-between z-10 relative">
+        <div>
+          <div className="p-6 flex items-center gap-3 border-b border-gray-100">
+            <div className="bg-[#0F5DA9] p-2 rounded-lg text-white">
+              <CheckSquare size={24} />
+            </div>
+            <h1 className="text-xl font-bold text-[#0F5DA9]">Zhazira ustaz AI</h1>
+          </div>
+          <nav className="mt-6 px-4">
+            <ul className="space-y-2">
+              <li onClick={() => setActiveTab('home')} className={`flex items-center gap-3 p-3 rounded-lg cursor-pointer transition-colors ${activeTab === 'home' ? 'bg-[#0F5DA9] text-white shadow-md' : 'text-gray-600 hover:bg-blue-50'}`}>
+                <BarChart2 size={20} /> <span>Басты бет</span>
+              </li>
+              <li onClick={() => setActiveTab('new_check')} className={`flex items-center gap-3 p-3 rounded-lg cursor-pointer transition-colors ${activeTab === 'new_check' ? 'bg-[#0F5DA9] text-white shadow-md' : 'text-gray-600 hover:bg-blue-50'}`}>
+                <FileText size={20} /> <span>Жаңа тексеру</span>
+              </li>
+              <li onClick={() => setActiveTab('archive')} className={`flex items-center gap-3 p-3 rounded-lg cursor-pointer transition-colors ${activeTab === 'archive' ? 'bg-[#0F5DA9] text-white shadow-md' : 'text-gray-600 hover:bg-blue-50'}`}>
+                <BookOpen size={20} /> <span>Есептер архиві</span>
+              </li>
+            </ul>
+          </nav>
+        </div>
+      </aside>
+
+      {/* ОРТАЛЫҚ ЖҰМЫС АЙМАҒЫ */}
+      <main className="flex-1 overflow-y-auto relative">
+        
+        {/* ЖОҒАРҒЫ ПАНЕЛЬ */}
+        <header className="bg-white p-4 shadow-sm flex justify-between items-center px-8">
+          <h2 className="text-xl font-semibold text-gray-700">
+            {activeTab === 'home' && 'Басты бет'}
+            {activeTab === 'new_check' && 'Жазба жұмысын тексеру және бағалау'}
+            {activeTab === 'archive' && 'Есептер архиві'}
+          </h2>
+          <div className="flex items-center gap-6">
+            <div className="flex items-center gap-3 border-l pl-6 border-gray-200">
+              <div className="w-10 h-10 bg-blue-100 rounded-full flex items-center justify-center text-[#0F5DA9] font-bold">Ж</div>
+              <div>
+                <p className="text-sm font-semibold">ЖАЗИРА ҰСТАЗ</p>
+                <p className="text-xs text-gray-500">Зерттеуші мұғалім</p>
+              </div>
+            </div>
+          </div>
+        </header>
+
+        <div className="p-8 max-w-5xl mx-auto space-y-6">
+          
+          {/* БАСТЫ БЕТ */}
+          {activeTab === 'home' && (
+            <div className="animate-fade-in space-y-6">
+              <div className="bg-gradient-to-r from-[#0F5DA9] to-blue-600 rounded-xl p-8 text-white shadow-lg flex justify-between items-center">
+                <div>
+                  <h2 className="text-3xl font-bold mb-2">Қош келдіңіз!</h2>
+                  <p className="text-blue-100">Бүгін сіздің көмекшіңіз Zhazira ustaz AI жұмысқа дайын.</p>
+                </div>
+                <button onClick={() => {setShowResults(false); setActiveTab('new_check');}} className="bg-white text-[#0F5DA9] px-6 py-3 rounded-lg font-bold shadow-md hover:bg-blue-50 transition-colors">
+                  + Жаңа тексеру
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center gap-4">
+                  <div className="bg-blue-100 p-4 rounded-full text-[#0F5DA9]"><FileText size={24} /></div>
+                  <div><p className="text-gray-500 text-sm">Тексерілген жұмыстар</p><p className="text-2xl font-bold text-gray-800">{archiveList.length}</p></div>
+                </div>
+                <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center gap-4">
+                  <div className="bg-green-100 p-4 rounded-full text-green-600"><CheckCircle size={24} /></div>
+                  <div><p className="text-gray-500 text-sm">Жүйе статусы</p><p className="text-xl font-bold text-gray-800">Іске қосылған</p></div>
+                </div>
+                <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 flex items-center gap-4">
+                  <div className="bg-purple-100 p-4 rounded-full text-purple-600"><BarChart2 size={24} /></div>
+                  <div><p className="text-gray-500 text-sm">Қамтитын сыныптар</p><p className="text-2xl font-bold text-gray-800">Шексіз (5-11)</p></div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ЕСЕПТЕР АРХИВІ */}
+          {activeTab === 'archive' && (
+            <div className="animate-fade-in bg-white rounded-xl shadow-sm border border-gray-100 p-6">
+              <div className="flex justify-between items-center mb-6 border-b pb-4">
+                <h2 className="text-xl font-bold text-gray-800">Есептер архиві</h2>
+                <div className="flex items-center gap-2">
+                  <div className="relative">
+                    <Search size={18} className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />
+                    <input type="text" placeholder="Оқушыны іздеу..." className="pl-10 pr-4 py-2 border border-gray-300 rounded-lg text-sm focus:ring-[#0F5DA9] focus:outline-none" />
+                  </div>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                {archiveList.length === 0 ? (
+                  <div className="text-center py-16 text-gray-400">
+                    <FolderOpen size={48} className="mx-auto mb-4 opacity-50" />
+                    <p className="text-lg">Әзірге сақталған есептер жоқ.</p>
+                    <p className="text-sm mt-2">Жаңа жұмысты тексеріп, «Сақтау» батырмасын басқанда осы жерде пайда болады.</p>
+                  </div>
+                ) : (
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-gray-50 text-gray-600">
+                      <tr>
+                        <th className="p-4 rounded-tl-lg font-semibold">Күні</th>
+                        <th className="p-4 font-semibold">Оқушы</th>
+                        <th className="p-4 font-semibold">Сынып</th>
+                        <th className="p-4 font-semibold">Жұмыс түрі</th>
+                        <th className="p-4 font-semibold">Баға</th>
+                        <th className="p-4 rounded-tr-lg font-semibold">Әрекет</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {archiveList.map((report) => (
+                        <tr key={report.id} className="hover:bg-gray-50 transition-colors">
+                          <td className="p-4 text-gray-500">{report.date}</td>
+                          <td className="p-4 font-medium text-gray-800">{report.studentName}</td>
+                          <td className="p-4 text-gray-600">{report.grade}</td>
+                          <td className="p-4 text-gray-600">{report.workType}</td>
+                          <td className="p-4">
+                            <span className="bg-green-100 text-green-700 px-2 py-1 rounded text-xs font-bold">
+                              {report.analysisResult?.score || "N/A"}
+                            </span>
+                          </td>
+                          <td className="p-4">
+                            <button onClick={() => viewArchiveReport(report)} className="text-[#0F5DA9] hover:text-blue-800 flex items-center gap-1 font-medium bg-blue-50 px-3 py-1.5 rounded-lg transition-colors">
+                              <Eye size={16}/> Қарау
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'new_check' && (
+            <>
+              {!showResults && (
+                <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100">
+                  <h3 className="text-lg font-semibold mb-4 border-b pb-2">Оқушы мәліметтері</h3>
+                  <div className="grid grid-cols-3 gap-6">
+                    <div className="col-span-3">
+                      <label className="block text-sm font-medium text-gray-700 mb-2">Оқушының аты-жөні:</label>
+                      <input type="text" name="studentName" value={formData.studentName} onChange={handleFormChange} placeholder="Мысалы: Асқаров Азамат" className="w-full border border-gray-300 rounded-lg p-2 focus:ring-[#0F5DA9]"/>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">Сынып:</label>
+                      <input type="text" name="grade" value={formData.grade} onChange={handleFormChange} placeholder="Мысалы: 8 «В»" className="w-full border border-gray-300 rounded-lg p-2 focus:ring-[#0F5DA9]"/>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">Пән:</label>
+                      <select name="subject" value={formData.subject} onChange={handleFormChange} className="w-full border border-gray-300 rounded-lg p-2 focus:ring-[#0F5DA9]">
+                        <option value="Қазақ тілі">Қазақ тілі</option>
+                        <option value="Қазақ әдебиеті">Қазақ әдебиеті</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">Жұмыс түрі:</label>
+                      <select name="workType" value={formData.workType} onChange={handleFormChange} className="w-full border border-gray-300 rounded-lg p-2 focus:ring-[#0F5DA9]">
+                        <option value="Диктант">Диктант</option>
+                        <option value="Шығарма">Шығарма</option>
+                        <option value="Эссе">Эссе</option>
+                        <option value="Мазмұндама">Мазмұндама</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-2">Тоқсан:</label>
+                      <select name="term" value={formData.term} onChange={handleFormChange} className="w-full border border-gray-300 rounded-lg p-2 focus:ring-[#0F5DA9]">
+                        <option value="I тоқсан">I тоқсан</option>
+                        <option value="II тоқсан">II тоқсан</option>
+                        <option value="III тоқсан">III тоқсан</option>
+                        <option value="IV тоқсан">IV тоқсан</option>
+                      </select>
+                    </div>
+                    <div className="col-span-2">
+                      <label className="block text-sm font-medium text-gray-700 mb-2">Тақырып:</label>
+                      <input type="text" name="topic" value={formData.topic} onChange={handleFormChange} placeholder="Мәтін тақырыбын енгізіңіз..." className="w-full border border-gray-300 rounded-lg p-2 focus:ring-[#0F5DA9]"/>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {!showResults && !isChecking && (
+                <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-100 relative">
+                  <h3 className="text-lg font-semibold mb-4 border-b pb-2 flex justify-between items-center">
+                    Оқушының жазба жұмысын жүктеу
+                    <span className="text-xs bg-[#0F5DA9] text-white px-2 py-1 rounded-full">AI Қосылған</span>
+                  </h3>
+                  
+                  <input type="file" ref={imageInputRef} className="hidden" accept="image/*" onChange={handleImageUpload} />
+
+                  {!fileUploaded ? (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                      <div 
+                        onClick={triggerImageUpload}
+                        className="border-2 border-dashed border-blue-300 rounded-xl p-8 text-center bg-blue-50 hover:bg-blue-100 hover:border-[#0F5DA9] cursor-pointer transition-all"
+                      >
+                        <ImageIcon size={48} className="mx-auto text-[#0F5DA9] mb-4" />
+                        <h4 className="font-semibold text-gray-800 mb-2">Қолмен жазылған жұмыс (Сурет)</h4>
+                        <p className="text-sm text-gray-600 mb-4">Жасанды Интеллект қолжазбаны өзі оқып, тексереді.</p>
+                        <button className="px-6 py-2 bg-white border border-[#0F5DA9] rounded-lg text-[#0F5DA9] font-medium pointer-events-none">
+                          📷 Суретті таңдау (JPG, PNG)
+                        </button>
+                      </div>
+
+                      <div 
+                        onClick={() => setShowTextModal(true)}
+                        className="border-2 border-dashed border-gray-300 rounded-xl p-8 text-center bg-gray-50 hover:bg-gray-100 hover:border-gray-500 cursor-pointer transition-all"
+                      >
+                        <Type size={48} className="mx-auto text-gray-500 mb-4" />
+                        <h4 className="font-semibold text-gray-700 mb-2">Электронды мәтін (Көшіріп қою)</h4>
+                        <p className="text-sm text-gray-500 mb-4">Word немесе PDF форматындағы мәтінді көшіріп қойыңыз.</p>
+                        <button className="px-6 py-2 bg-white border border-gray-300 rounded-lg text-gray-700 font-medium pointer-events-none">
+                          📝 Мәтінді енгізу
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="border-2 border-dashed border-green-400 bg-green-50 rounded-xl p-10 text-center">
+                      <div className="flex flex-col items-center">
+                        <div className="bg-green-100 p-3 rounded-full mb-3 text-[#2E7D32]">
+                          <CheckCircle size={32} />
+                        </div>
+                        <p className="text-[#2E7D32] font-semibold">Сәтті жүктелді: {uploadedFileName}</p>
+                        <div className="mt-6 flex gap-4 justify-center">
+                          <button onClick={deleteFile} className="flex items-center gap-2 px-4 py-2 text-red-600 bg-red-50 rounded-lg hover:bg-red-100">
+                            <Trash2 size={16} /> Өшіру
+                          </button>
+                          <button onClick={() => setShowPreviewModal(true)} className="flex items-center gap-2 px-4 py-2 text-blue-600 bg-blue-50 rounded-lg hover:bg-blue-100">
+                            <Eye size={16} /> Алдын ала қарау
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="mt-8 text-center border-t pt-6">
+                    <button 
+                      onClick={startChecking}
+                      className={`px-10 py-3 rounded-lg text-white font-bold flex items-center justify-center mx-auto gap-3 text-lg shadow-md transition-all ${fileUploaded ? 'bg-[#0F5DA9] hover:bg-blue-800 hover:scale-105' : 'bg-gray-300 cursor-not-allowed'}`}
+                    >
+                      <Search size={24} /> Шынайы AI Тексеруді Бастау
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* ТЕКСЕРУ ПРОЦЕСІ */}
+              {isChecking && (
+                <div className="bg-white p-12 rounded-xl shadow-sm border border-gray-100 text-center flex flex-col items-center justify-center min-h-[400px]">
+                  <div className="relative w-20 h-20 mb-6">
+                    <div className="absolute inset-0 border-4 border-gray-200 rounded-full"></div>
+                    <div className="absolute inset-0 border-4 border-[#0F5DA9] rounded-full border-t-transparent animate-spin"></div>
+                  </div>
+                  <h2 className="text-2xl font-bold text-[#0F5DA9] mb-8">Жасанды Интеллект талдап жатыр...</h2>
+                  <div className="w-full max-w-md text-left space-y-3 bg-gray-50 p-6 rounded-lg border border-gray-100">
+                    {checkSteps.map((step, index) => (
+                      <div key={index} className={`flex items-center gap-3 p-2 rounded ${index < checkProgress ? 'text-green-600' : index === checkProgress ? 'text-[#0F5DA9] font-bold bg-blue-100 rounded-lg shadow-sm' : 'text-gray-400'}`}>
+                        {index < checkProgress ? <CheckCircle size={20} /> : index === checkProgress ? <Search size={20} className="animate-pulse" /> : <div className="w-5 h-5 rounded-full border-2 border-current"></div>}
+                        <span>{step}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* ШЫНАЙЫ ЕСЕП НӘТИЖЕСІ */}
+              {showResults && analysisResult && (
+                <div className="space-y-6 animate-fade-in">
+                  
+                  <div className="flex flex-wrap gap-3 justify-end">
+                    <button onClick={copyToClipboard} className="flex items-center gap-2 px-4 py-2 bg-white border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50 shadow-sm"><Copy size={16} /> Көшіріп алу</button>
+                    <button onClick={saveReport} className="flex items-center gap-2 px-4 py-2 bg-[#0F5DA9] text-white rounded-lg hover:bg-blue-800 shadow-sm"><Save size={16} /> Сақтау</button>
+                    <button onClick={() => {setShowResults(false); deleteFile();}} className="flex items-center gap-2 px-4 py-2 bg-white border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50 shadow-sm"><RefreshCw size={16} /> Жаңа тексеру</button>
+                  </div>
+
+                  <div id="report-content" className="bg-white p-8 rounded-xl shadow-lg border border-gray-200">
+                    <div className="border-b-2 border-[#0F5DA9] pb-4 mb-6">
+                      <h2 className="text-2xl font-bold text-gray-800">Педагогикалық сараптама (AI Нәтижесі)</h2>
+                    </div>
+
+                    <div className="bg-blue-50 text-blue-800 border border-blue-200 p-4 rounded-lg mb-8 text-sm font-medium flex items-center gap-3">
+                      <Info size={24} className="text-[#0F5DA9] shrink-0" />
+                      Бұл сараптама сіз жүктеген "{uploadedFileName}" файлындағы нақты мәтінді (немесе суреттегі қолжазбаны) жасанды интеллекттің оқуы негізінде жасалды.
+                    </div>
+
+                    {/* Тек осы id="copy-target" ішіндегі мәлімет қана көшіріледі */}
+                    <div id="copy-target">
+                      {/* 1. Оқушы туралы мәлімет */}
+                      <section className="mb-8">
+                        <h3 className="text-lg font-bold text-[#0F5DA9] mb-4 flex items-center gap-2"><User size={20}/> 1. Оқушы туралы мәлімет</h3>
+                        <div className="bg-gray-50 border border-gray-200 p-5 rounded-lg grid grid-cols-2 gap-y-4 gap-x-8 text-sm">
+                          <p className="flex justify-between border-b pb-1 col-span-2"><span className="text-gray-500">Аты-жөні:</span> <strong className="text-gray-800 text-base uppercase">{formData.studentName || "Көрсетілмеген"}</strong></p>
+                          <p className="flex justify-between border-b pb-1"><span className="text-gray-500">Сыныбы:</span> <strong className="text-gray-800">{formData.grade}</strong></p>
+                          <p className="flex justify-between border-b pb-1"><span className="text-gray-500">Пәні:</span> <strong className="text-gray-800">{formData.subject}</strong></p>
+                          <p className="flex justify-between border-b pb-1"><span className="text-gray-500">Жұмыс түрі:</span> <strong className="text-gray-800">{formData.workType}</strong></p>
+                          <p className="flex justify-between border-b pb-1"><span className="text-gray-500">Тоқсан:</span> <strong className="text-gray-800">{formData.term}</strong></p>
+                          <p className="flex justify-between col-span-2 border-b pb-1"><span className="text-gray-500">Тақырыбы:</span> <strong className="text-gray-800">{formData.topic || "Көрсетілмеген"}</strong></p>
+                        </div>
+                      </section>
+
+                      {/* 2. Бағалау нәтижесі */}
+                      <section className="mb-8">
+                        <h3 className="text-lg font-bold text-[#0F5DA9] mb-4 flex items-center gap-2"><CheckCircle size={20}/> 2. Жүйелік бағалау нәтижесі</h3>
+                      <table className="w-full mb-8" style={{ borderSpacing: 0, borderCollapse: 'separate' }}>
+                        <tbody>
+                          <tr>
+                            <td className="w-[31%] bg-green-50 border border-green-200 p-5 rounded-xl text-center align-top shadow-sm">
+                              <p className="text-sm text-green-700 font-semibold mb-2 uppercase tracking-wide m-0">Ұсынылған Баға</p>
+                              <p className="text-4xl font-black text-[#2E7D32] m-0">{analysisResult.score || "N/A"}</p>
+                            </td>
+                            <td className="w-[3.5%] p-0 m-0 border-none bg-transparent"></td>
+                            <td className="w-[31%] bg-blue-50 border border-blue-200 p-5 rounded-xl text-center align-top shadow-sm">
+                              <p className="text-sm text-blue-700 font-semibold mb-2 uppercase tracking-wide m-0">Білім Сапасы</p>
+                              <p className="text-4xl font-black text-[#0F5DA9] m-0">{analysisResult.quality || "N/A"}</p>
+                            </td>
+                            <td className="w-[3.5%] p-0 m-0 border-none bg-transparent"></td>
+                            <td className="w-[31%] bg-purple-50 border border-purple-200 p-5 rounded-xl text-center align-top shadow-sm">
+                              <p className="text-sm text-purple-700 font-semibold mb-2 uppercase tracking-wide m-0">Оқушы Деңгейі</p>
+                              <p className="text-2xl font-bold text-purple-800 mt-2 m-0">{analysisResult.level || "Анықталмады"}</p>
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+
+                      <div className="space-y-6">
+                        <h4 className="font-bold text-gray-800 text-lg border-b pb-2">Табылған қателер талдауы:</h4>
+                        
+                        {/* Каллиграфия */}
+                        {analysisResult.calligraphy && (
+                          <div className="border border-indigo-200 rounded-lg overflow-hidden shadow-sm">
+                            <div className="bg-indigo-50 px-4 py-3 font-bold text-indigo-800 border-b border-indigo-200 flex items-center gap-2">
+                              <PenTool size={18} /> Каллиграфия және жазу мәдениеті
+                            </div>
+                            <div className="p-4 bg-white text-gray-700 text-sm leading-relaxed">
+                              {analysisResult.calligraphy}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Орфография */}
+                        <div className="border border-red-200 rounded-lg overflow-hidden shadow-sm">
+                          <div className="bg-red-50 px-4 py-3 font-bold text-[#D32F2F] border-b border-red-200 flex justify-between">
+                            <span>Орфографиялық қателер</span>
+                            <span className="bg-white px-2 py-1 rounded text-xs border border-red-200">{analysisResult.orthography?.length || 0} қате</span>
+                          </div>
+                          {analysisResult.orthography && analysisResult.orthography.length > 0 ? (
+                            <table className="w-full text-left text-sm">
+                              <thead className="bg-white">
+                                <tr><th className="p-3 w-1/3 text-gray-500 font-medium border-b">Оқушы нұсқасы</th><th className="p-3 w-1/3 text-gray-500 font-medium border-b">Қате түрі / Ережесі</th><th className="p-3 w-1/3 text-gray-500 font-medium border-b">Дұрыс нұсқасы</th></tr>
+                              </thead>
+                              <tbody>
+                                {analysisResult.orthography.map((err, idx) => (
+                                  <tr key={idx} className="border-b last:border-b-0 bg-white hover:bg-gray-50">
+                                    <td className="p-3 font-semibold text-red-600 line-through">{err.wrong}</td>
+                                    <td className="p-3 text-gray-600">{err.type}</td>
+                                    <td className="p-3 font-bold text-green-600 bg-green-50/50">{err.correct}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          ) : (
+                            <p className="p-4 text-gray-500 bg-white text-center italic">Орфографиялық қателер табылған жоқ.</p>
+                          )}
+                        </div>
+
+                        {/* Пунктуация */}
+                        <div className="border border-yellow-200 rounded-lg overflow-hidden shadow-sm">
+                          <div className="bg-yellow-50 px-4 py-3 font-bold text-yellow-800 border-b border-yellow-200 flex justify-between">
+                            <span>Пунктуациялық қателер</span>
+                            <span className="bg-white px-2 py-1 rounded text-xs border border-yellow-200">{analysisResult.punctuation?.length || 0} қате</span>
+                          </div>
+                          {analysisResult.punctuation && analysisResult.punctuation.length > 0 ? (
+                            <table className="w-full text-left text-sm bg-white">
+                              <thead className="bg-white">
+                                <tr><th className="p-3 w-1/2 text-gray-500 font-medium border-b">Қате сөйлем</th><th className="p-3 w-1/2 text-gray-500 font-medium border-b">Дұрыс нұсқасы</th></tr>
+                              </thead>
+                              <tbody>
+                                {analysisResult.punctuation.map((err, idx) => (
+                                  <tr key={idx} className="border-b last:border-b-0 hover:bg-gray-50">
+                                    <td className="p-3 text-gray-700">{err.wrong}</td>
+                                    <td className="p-3 font-medium text-[#0F5DA9] bg-blue-50/30">{err.correct}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          ) : (
+                            <p className="p-4 text-gray-500 bg-white text-center italic">Пунктуациялық қателер табылған жоқ.</p>
+                          )}
+                        </div>
+
+                        {/* Грамматика */}
+                        <div className="border border-orange-200 rounded-lg overflow-hidden shadow-sm">
+                          <div className="bg-orange-50 px-4 py-3 font-bold text-orange-800 border-b border-orange-200 flex justify-between">
+                            <span>Грамматикалық / Стилистикалық қателер</span>
+                            <span className="bg-white px-2 py-1 rounded text-xs border border-orange-200">{analysisResult.grammar?.length || 0} қате</span>
+                          </div>
+                          {analysisResult.grammar && analysisResult.grammar.length > 0 ? (
+                            <table className="w-full text-left text-sm bg-white">
+                              <thead className="bg-white">
+                                <tr><th className="p-3 w-1/2 text-gray-500 font-medium border-b">Қате қолданыс</th><th className="p-3 w-1/2 text-gray-500 font-medium border-b">Ұсынылған түзету</th></tr>
+                              </thead>
+                              <tbody>
+                                {analysisResult.grammar.map((err, idx) => (
+                                  <tr key={idx} className="border-b last:border-b-0 hover:bg-gray-50">
+                                    <td className="p-3 text-gray-700">{err.wrong}</td>
+                                    <td className="p-3 font-medium text-green-600 bg-green-50/30">{err.correct}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          ) : (
+                            <p className="p-4 text-gray-500 bg-white text-center italic">Грамматикалық қателер табылған жоқ.</p>
+                          )}
+                        </div>
+                      </div>
+                    </section>
+
+                    {/* 3. Педагогикалық талдау */}
+                    <section className="mb-8">
+                      <h3 className="text-lg font-bold text-[#0F5DA9] mb-3 flex items-center gap-2"><FileText size={20}/> 3. Педагогикалық талдау</h3>
+                      <div className="bg-[#F8FAFC] p-6 rounded-lg text-sm text-gray-800 space-y-4 leading-relaxed border-l-4 border-[#0F5DA9] shadow-inner">
+                        <p><strong>Педагогикалық анықтама:</strong> Талдау барысында {formData.grade} сыныбында {formData.subject.toLowerCase()} пәнінен {formData.term.toLowerCase()} бойынша оқушының жазба жұмысы бағаланды.</p>
+                        <p><strong>Деңгейді сипаттау:</strong> {analysisResult.analysis || "Оқушы орташадан жоғары деңгейді көрсетті. Дегенмен, қатемен жұмыс жасауды қажет етеді."}</p>
+                      </div>
+                    </section>
+
+                    {/* 4. Әдістемелік кеңестер */}
+                    <section className="mb-8">
+                      <h3 className="text-lg font-bold text-[#0F5DA9] mb-3 flex items-center gap-2"><BookOpen size={20}/> 4. Әдістемелік кеңестер (НЗМ стандарты)</h3>
+                      <ul className="list-disc pl-5 space-y-2 text-sm text-gray-700 bg-gray-50 p-5 rounded-lg border border-gray-200">
+                        {analysisResult.recommendations?.map((rec, idx) => (
+                          <li key={idx} className="pl-1 leading-relaxed"><strong className="text-gray-800">Ұсыныс {idx + 1}:</strong> {rec}</li>
+                        )) || (
+                          <li>Оқушымен жеке жұмысты күшейтіп, сөздік қорын арттыруға баса назар аудару керек.</li>
+                        )}
+                      </ul>
+                    </section>
+                      {/* 5. Қорытынды ұсыныс (Іс-әрекет) */}
+                      <section>
+                        <h3 className="text-lg font-bold text-[#0F5DA9] mb-3 flex items-center gap-2"><CheckSquare size={20}/> 5. Қорытынды ұсыныс (Іс-әрекет жоспары)</h3>
+                        <div className="bg-blue-50/50 border border-blue-100 p-5 rounded-lg">
+                          <ol className="list-decimal pl-5 space-y-3 text-sm text-gray-800 font-medium">
+                            {analysisResult.actionPlan?.map((plan, idx) => (
+                              <li key={idx} className="leading-relaxed">{plan}</li>
+                            )) || (
+                              <li>Оқушыға қатемен жұмыс дәптерін аштырып, ережелерді қайталау.</li>
+                            )}
+                          </ol>
+                        </div>
+                      </section>
+                      
+                      <div className="mt-10 text-right text-sm text-gray-500 border-t pt-4 font-medium">
+                        Әзірлеген: Зерттеуші мұғалім ЖАЗИРА ҰСТАЗ
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* МӘТІН ЕНГІЗУ МОДАЛЫ */}
+        {showTextModal && (
+          <div className="fixed inset-0 bg-black bg-opacity-70 flex justify-center items-center z-50 p-4">
+            <div className="bg-white rounded-xl shadow-2xl w-full max-w-2xl flex flex-col animate-fade-in-down">
+              <div className="flex justify-between items-center p-4 border-b">
+                <h3 className="text-lg font-bold text-gray-800 flex items-center gap-2">
+                  <Type size={20} className="text-[#0F5DA9]" />
+                  Мәтінді көшіріп қою
+                </h3>
+                <button onClick={() => setShowTextModal(false)} className="text-gray-500 hover:text-red-500">
+                  <X size={24} />
+                </button>
+              </div>
+              <div className="p-4">
+                <p className="text-sm text-gray-500 mb-3">Оқушының Word немесе PDF форматындағы жұмысын төмендегі өріске көшіріп (paste) қойыңыз:</p>
+                <textarea 
+                  className="w-full h-64 border border-gray-300 rounded-lg p-4 focus:ring-2 focus:ring-[#0F5DA9] focus:outline-none resize-none"
+                  placeholder="Оқушының мәтінін осында енгізіңіз..."
+                  value={tempText}
+                  onChange={(e) => setTempText(e.target.value)}
+                ></textarea>
+              </div>
+              <div className="p-4 border-t flex justify-end gap-3">
+                <button onClick={() => setShowTextModal(false)} className="px-4 py-2 text-gray-600 bg-gray-100 rounded-lg hover:bg-gray-200">Бас тарту</button>
+                <button onClick={handleTextSubmit} className="px-6 py-2 bg-[#0F5DA9] text-white rounded-lg hover:bg-blue-800 font-medium">Сақтау</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* СУРЕТТІ АЛДЫН АЛА ҚАРАУ МОДАЛЫ */}
+        {showPreviewModal && (
+          <div className="fixed inset-0 bg-black bg-opacity-70 flex justify-center items-center z-50 p-4">
+            <div className="bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col">
+              <div className="flex justify-between items-center p-4 border-b">
+                <h3 className="text-lg font-bold text-gray-800 flex items-center gap-2">
+                  <Eye size={20} className="text-[#0F5DA9]" />
+                  Алдын ала қарау: {uploadedFileName}
+                </h3>
+                <button onClick={() => setShowPreviewModal(false)} className="text-gray-500 hover:text-red-500"><X size={24} /></button>
+              </div>
+              <div className="p-4 flex-1 overflow-auto bg-gray-100 flex justify-center items-center">
+                {previewType === 'image' && previewUrl ? (
+                  <img src={previewUrl} alt="Жүктелген жұмыс" className="max-w-full max-h-[70vh] object-contain rounded shadow-sm bg-white border border-gray-300" />
+                ) : (
+                  <div className="text-center bg-white p-8 rounded-lg shadow-sm w-full max-w-xl text-left border">
+                    <p className="font-semibold text-gray-700 border-b pb-2 mb-4">Енгізілген мәтін:</p>
+                    <p className="text-gray-600 whitespace-pre-wrap">{textContent}</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+};
+
+export default App;
